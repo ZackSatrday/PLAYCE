@@ -6,11 +6,24 @@ import {
   type YtPlayerInstance,
 } from "@/lib/youtube-iframe-api";
 import { usePlayer } from "@/context/player-context";
-import { saveProgress } from "@/hooks/use-progress";
+import {
+  saveLessonProgress,
+  saveProgress,
+  sendLessonProgressBeacon,
+} from "@/hooks/use-progress";
+import {
+  shouldWriteCheckpoint,
+  type CheckpointTrigger,
+} from "@/lib/lms/progress-checkpoint";
+
+/** A jump larger than this between two 1.5s ticks is treated as a seek. */
+const SEEK_JUMP_SECONDS = 5;
 
 type YoutubeEmbedProps = {
   playlistDbId: string;
   videoId: string;
+  /** When set, checkpoints go to `lesson_progress` instead of legacy `progress`. */
+  lessonId?: string | null;
   resumeTimestampRef?: MutableRefObject<number>;
   /** Called whenever the player reports a valid video length (may repeat; not only first load). */
   onDurationSeconds: (durationSeconds: number) => void;
@@ -22,6 +35,7 @@ type YoutubeEmbedProps = {
 export function YoutubeEmbed({
   playlistDbId,
   videoId,
+  lessonId,
   resumeTimestampRef,
   onDurationSeconds,
   onTime,
@@ -37,7 +51,15 @@ export function YoutubeEmbed({
 
   const isPlayerReady = useRef(false);
   const activeVideoRef = useRef(videoId);
+  const lessonIdRef = useRef<string | null>(lessonId ?? null);
   const lastLoadedVideoIdRef = useRef<string | null>(null);
+
+  // Checkpoint bookkeeping, all refs so the 1.5s tick never re-renders.
+  const lastCheckpointAtRef = useRef<number | null>(null);
+  const lastCheckpointPositionRef = useRef<number | null>(null);
+  const lastTickPositionRef = useRef<number | null>(null);
+  const watchAccumulatedRef = useRef(0);
+  const playingSinceRef = useRef<number | null>(null);
 
   const [isApiReady, setIsApiReady] = useState(false);
 
@@ -46,6 +68,14 @@ export function YoutubeEmbed({
     onTimeRef.current = onTime;
     onEndedRef.current = onEnded;
   }, [onDurationSeconds, onTime, onEnded]);
+
+  useEffect(() => {
+    activeVideoRef.current = videoId;
+  }, [videoId]);
+
+  useEffect(() => {
+    lessonIdRef.current = lessonId ?? null;
+  }, [lessonId]);
 
   const emitDuration = (p: YtPlayerInstance) => {
     try {
@@ -58,9 +88,66 @@ export function YoutubeEmbed({
     }
   };
 
+  const currentWatchSeconds = () => {
+    const live =
+      playingSinceRef.current === null
+        ? 0
+        : (Date.now() - playingSinceRef.current) / 1000;
+    return Math.max(0, Math.floor(watchAccumulatedRef.current + live));
+  };
+
+  const pauseWatchClock = () => {
+    if (playingSinceRef.current !== null) {
+      watchAccumulatedRef.current +=
+        (Date.now() - playingSinceRef.current) / 1000;
+      playingSinceRef.current = null;
+    }
+  };
+
+  const saveCheckpoint = (
+    trigger: CheckpointTrigger,
+    positionSeconds: number,
+    {
+      completed,
+      keepalive,
+    }: { completed?: boolean; keepalive?: boolean } = {},
+  ) => {
+    const lesson = lessonIdRef.current;
+    const vid = activeVideoRef.current;
+    const duration = playerRef.current?.getDuration?.() ?? 0;
+    const watchSeconds =
+      trigger === "pause" || trigger === "unload"
+        ? currentWatchSeconds()
+        : null;
+
+    if (lesson) {
+      void saveLessonProgress(lesson, positionSeconds, {
+        trigger,
+        durationSeconds:
+          Number.isFinite(duration) && duration > 0 ? duration : null,
+        completed,
+        watchSeconds,
+        keepalive,
+      });
+      lastCheckpointAtRef.current = Date.now();
+      lastCheckpointPositionRef.current = Math.floor(positionSeconds);
+      return;
+    }
+
+    if (vid) {
+      void saveProgress(
+        playlistDbId,
+        vid,
+        Math.floor(positionSeconds),
+        completed === true,
+      );
+    }
+  };
+
+  const saveCheckpointRef = useRef(saveCheckpoint);
   useEffect(() => {
-    activeVideoRef.current = videoId;
-  }, [videoId]);
+    saveCheckpointRef.current = saveCheckpoint;
+  });
 
   /** Script / API — once */
   useEffect(() => {
@@ -124,22 +211,34 @@ export function YoutubeEmbed({
         },
         onStateChange: (e) => {
           emitDuration(e.target);
+
+          // 1 = playing, 2 = paused, 0 = ended, 3 = buffering.
+          if (e.data === 1) {
+            if (playingSinceRef.current === null) {
+              playingSinceRef.current = Date.now();
+            }
+            return;
+          }
+
           if (e.data === 0) {
+            pauseWatchClock();
             const totalSeconds = Math.floor(e.target.getDuration?.() ?? 0);
-            void saveProgress(
-              playlistDbId,
-              activeVideoRef.current,
-              totalSeconds,
-              true,
-            );
+            saveCheckpointRef.current("pause", totalSeconds, {
+              completed: true,
+            });
             onEndedRef.current();
-          } else if (e.data === 2) {
+            return;
+          }
+
+          if (e.data === 2) {
+            pauseWatchClock();
             const t = e.target.getCurrentTime?.() ?? 0;
-            void saveProgress(
-              playlistDbId,
-              activeVideoRef.current,
-              Math.floor(t),
-            );
+            saveCheckpointRef.current("pause", Math.floor(t));
+            return;
+          }
+
+          if (e.data === 3) {
+            pauseWatchClock();
           }
         },
       },
@@ -154,7 +253,30 @@ export function YoutubeEmbed({
       if (!p?.getCurrentTime) return;
       try {
         emitDuration(p);
-        onTimeRef.current(p.getCurrentTime());
+        const t = p.getCurrentTime();
+        onTimeRef.current(t);
+
+        if (!lessonIdRef.current) return;
+
+        const previousTick = lastTickPositionRef.current;
+        const trigger: CheckpointTrigger =
+          previousTick !== null && Math.abs(t - previousTick) > SEEK_JUMP_SECONDS
+            ? "seek"
+            : "tick";
+
+        if (
+          shouldWriteCheckpoint({
+            trigger,
+            positionSeconds: t,
+            nowMs: Date.now(),
+            lastWriteAtMs: lastCheckpointAtRef.current,
+            lastWritePositionSeconds: lastCheckpointPositionRef.current,
+          })
+        ) {
+          saveCheckpointRef.current(trigger, Math.floor(t));
+        }
+
+        lastTickPositionRef.current = t;
       } catch {
         /* ignore */
       }
@@ -183,6 +305,12 @@ export function YoutubeEmbed({
     const vid = activeVideoRef.current;
     if (vid === lastLoadedVideoIdRef.current) return;
 
+    lastCheckpointAtRef.current = null;
+    lastCheckpointPositionRef.current = null;
+    lastTickPositionRef.current = null;
+    watchAccumulatedRef.current = 0;
+    playingSinceRef.current = null;
+
     const startSeconds = Math.max(0, resumeTimestampRef?.current ?? 0);
     try {
       p.loadVideoById({ videoId: vid, startSeconds });
@@ -197,12 +325,22 @@ export function YoutubeEmbed({
 
   useEffect(() => {
     async function handleVisibilityChange() {
-      if (document.visibilityState === "hidden") {
-        const time = playerRef.current?.getCurrentTime?.() ?? 0;
-        const vid = activeVideoRef.current;
-        if (vid && time > 5) {
-          await saveProgress(playlistDbId, vid, Math.floor(time));
-        }
+      if (document.visibilityState !== "hidden") return;
+
+      const time = playerRef.current?.getCurrentTime?.() ?? 0;
+      const lesson = lessonIdRef.current;
+      const vid = activeVideoRef.current;
+
+      if (lesson && time > 0) {
+        pauseWatchClock();
+        saveCheckpointRef.current("unload", Math.floor(time), {
+          keepalive: true,
+        });
+        return;
+      }
+
+      if (vid && time > 5) {
+        await saveProgress(playlistDbId, vid, Math.floor(time));
       }
     }
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -213,7 +351,17 @@ export function YoutubeEmbed({
   useEffect(() => {
     function handlePageHide() {
       const time = playerRef.current?.getCurrentTime?.() ?? 0;
+      const lesson = lessonIdRef.current;
       const vid = activeVideoRef.current;
+
+      if (lesson && time > 0) {
+        sendLessonProgressBeacon(lesson, Math.floor(time), {
+          trigger: "unload",
+          watchSeconds: currentWatchSeconds(),
+        });
+        return;
+      }
+
       if (vid && time > 5) {
         const payload = JSON.stringify({
           playlist_id: playlistDbId,

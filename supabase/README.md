@@ -16,6 +16,12 @@ supabase db push
 | `0004_progress_preserve_completed.sql` | Trigger on legacy `progress` that keeps `completed = true` from being cleared (skipped if the table is absent) |
 | `0005_course_import_lease.sql` | Adds an expiry to claim and recover pending playlist imports |
 | `0006_progress_preserve_completed_null.sql` | Updates the legacy progress trigger to preserve completion on writes of `NULL` |
+| `0007_lesson_progress.sql` | Lesson checkpoints, resume state, completion trigger, and per-user RLS |
+| `0008_video_assets_generation_jobs.sql` | Shared video summary cache, generation lock, and service-role claim function |
+| `0009_delete_course_with_playlist.sql` | Deletes the LMS course hierarchy in the same transaction as its legacy playlist |
+
+The summary route requires `SUPABASE_SERVICE_ROLE_KEY` as a server-only
+environment variable. Never expose it with a `NEXT_PUBLIC_` prefix.
 
 `0001_lms_core.sql` is safe to re-run: it uses `IF NOT EXISTS` for tables and
 indexes and drops each policy before recreating it.
