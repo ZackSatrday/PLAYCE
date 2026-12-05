@@ -107,3 +107,58 @@ test("clients cannot claim generation jobs", async () => {
     /permission denied/i,
   );
 });
+
+test("summary quota gates new jobs per user and resets at UTC midnight", async () => {
+  const firstVideo = "00000000001";
+  const secondVideo = "00000000002";
+  const blockedVideo = "00000000003";
+  const nextDayVideo = "00000000004";
+  const claim = async (user, video) =>
+    (await ctx.asServiceRole((db) =>
+      db.query("select * from public.claim_summary_job_with_quota($1, $2, 2)", [
+        user,
+        video,
+      ]),
+    )).rows[0];
+
+  await assert.rejects(
+    () => ctx.asUser(USER_A, (db) =>
+      db.query("select * from public.claim_summary_job_with_quota($1, $2, 2)", [
+        USER_A,
+        firstVideo,
+      ]),
+    ),
+    /permission denied/i,
+  );
+
+  assert.equal((await claim(USER_A, firstVideo)).claimed, true);
+  assert.deepEqual(await claim(USER_A, firstVideo), {
+    claimed: false, status: "processing", retry_after: null,
+  });
+
+  const { rows: [cooldown] } = await ctx.db.query(
+    `update public.generation_jobs
+     set status = 'rate_limited', retry_after = now() + interval '2 minutes'
+     where youtube_video_id = $1 returning retry_after`,
+    [firstVideo],
+  );
+  assert.deepEqual(await claim(USER_A, firstVideo), {
+    claimed: false, status: "rate_limited", retry_after: cooldown.retry_after,
+  });
+  assert.equal((await claim(USER_A, secondVideo)).claimed, true);
+
+  const { rows: [reset] } = await ctx.db.query(
+    "select (((now() at time zone 'UTC')::date + 1)::timestamp at time zone 'UTC') as retry_after",
+  );
+  assert.deepEqual(await claim(USER_A, blockedVideo), {
+    claimed: false, status: "user_limited", retry_after: reset.retry_after,
+  });
+  // A rejected request did not claim the video or consume another user's quota.
+  assert.equal((await claim(USER_B, blockedVideo)).claimed, true);
+
+  await ctx.db.query(
+    "update public.summary_request_quota set quota_day = quota_day - 1 where user_id = $1",
+    [USER_A],
+  );
+  assert.equal((await claim(USER_A, nextDayVideo)).claimed, true);
+});

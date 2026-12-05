@@ -8,7 +8,7 @@ const CHAPTERS = [
   { start_sec: 0, title: "Introduction", summary: "Introduces the lesson." },
 ];
 
-function fakeSupabase({ asset = null } = {}) {
+function fakeSupabase({ asset = null, quotaResetAt = null } = {}) {
   const db = {
     video_assets: asset ? [asset] : [],
     generation_jobs: [],
@@ -79,18 +79,26 @@ function fakeSupabase({ asset = null } = {}) {
     db,
     from,
     rpc(name, args) {
-      assert.equal(name, "claim_generation_job");
+      assert.equal(name, "claim_summary_job_with_quota");
+      assert.equal(args.p_user_id, USER);
+      assert.equal(args.p_daily_limit, 20);
       const query = {
         maybeSingle() {
+          if (quotaResetAt) {
+            return Promise.resolve({
+              data: { claimed: false, status: "user_limited", retry_after: quotaResetAt },
+              error: null,
+            });
+          }
           let job = db.generation_jobs.find(
             (row) =>
               row.youtube_video_id === args.p_youtube_video_id &&
-              row.job_type === args.p_job_type,
+              row.job_type === "summary",
           );
           if (!job) {
             job = {
               youtube_video_id: args.p_youtube_video_id,
-              job_type: args.p_job_type,
+              job_type: "summary",
               status: "processing",
               attempts: 1,
               retry_after: null,
@@ -285,6 +293,25 @@ test("the per-user daily cap blocks uncached generation with 429 details", async
   assert.equal(generationCalls, 0);
   // The job is never claimed when the cap is reached.
   assert.equal(supabase.db.generation_jobs.length, 0);
+});
+
+test("exhausted request quota returns the database reset time without fetching a transcript", async () => {
+  const quotaResetAt = "2026-11-29T00:00:00.000Z";
+  const supabase = fakeSupabase({ quotaResetAt });
+  let transcriptCalls = 0;
+  const result = await requestVideoSummary(
+    supabase,
+    USER,
+    { videoId: VIDEO, title: "Lesson" },
+    dependencies({
+      fetchTranscript: async () => {
+        transcriptCalls += 1;
+        return dependencies().fetchTranscript();
+      },
+    }),
+  );
+  assert.deepEqual(result, { state: "user_limited", retryAfter: quotaResetAt });
+  assert.equal(transcriptCalls, 0);
 });
 
 test("unexpected generation errors release the lock for a later retry", async () => {

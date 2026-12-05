@@ -6,11 +6,10 @@ import type { SummaryChapter } from "@/lib/lms/summary-generation";
 const RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000;
 
 /**
- * Per-user daily cap on provider attempts (design doc: "per-user daily cap
- * and cooldown on generation endpoints"), counted from `llm_call` events for
- * the current UTC day. Shared across server instances through the database.
+ * Use the existing per-user UTC daily threshold for both provider attempts
+ * and new summary job claims.
  */
-const DAILY_LLM_CALL_LIMIT = 20;
+const DAILY_SUMMARY_LIMIT = 20;
 
 export class VideoSummaryError extends Error {
   readonly status: number;
@@ -143,16 +142,17 @@ export async function requestVideoSummary(
     .gte("created_at", dayStart.toISOString());
   if (limitError) throw new VideoSummaryError(limitError.message);
 
-  if ((llmCalls ?? 0) >= DAILY_LLM_CALL_LIMIT) {
+  if ((llmCalls ?? 0) >= DAILY_SUMMARY_LIMIT) {
     const resetsAt = new Date(dayStart);
     resetsAt.setUTCDate(resetsAt.getUTCDate() + 1);
     return { state: "user_limited", retryAfter: resetsAt.toISOString() };
   }
 
   const { data: claimData, error: claimError } = await supabase
-    .rpc("claim_generation_job", {
+    .rpc("claim_summary_job_with_quota", {
+      p_user_id: userId,
       p_youtube_video_id: videoId,
-      p_job_type: "summary",
+      p_daily_limit: DAILY_SUMMARY_LIMIT,
     })
     .maybeSingle();
   if (claimError) throw new VideoSummaryError(claimError.message);
@@ -160,6 +160,9 @@ export async function requestVideoSummary(
   if (!claim) throw new VideoSummaryError("Could not claim summary job");
 
   if (!claim.claimed) {
+    if (claim.status === "user_limited") {
+      return { state: "user_limited", retryAfter: claim.retry_after };
+    }
     if (claim.status === "rate_limited") {
       return { state: "rate_limited", retryAfter: claim.retry_after };
     }
