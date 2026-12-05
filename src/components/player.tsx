@@ -9,6 +9,7 @@ type PlayerProps = {
   playlistDbId: string;
   ytVideoId: string;
   title: string;
+  lessonId?: string | null;
   onVideoCompleted?: () => void;
   onVideoWatched?: (videoId: string) => void;
   resumeTimestampRef?: MutableRefObject<number>;
@@ -18,6 +19,7 @@ export function Player({
   playlistDbId,
   ytVideoId,
   title,
+  lessonId,
   onVideoCompleted,
   onVideoWatched,
   resumeTimestampRef,
@@ -53,6 +55,7 @@ export function Player({
         <YoutubeEmbed
           playlistDbId={playlistDbId}
           videoId={ytVideoId}
+          lessonId={lessonId}
           resumeTimestampRef={resumeTimestampRef}
           onDurationSeconds={onDurationSeconds}
           onTime={onTime}

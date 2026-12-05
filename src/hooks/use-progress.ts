@@ -1,6 +1,8 @@
 "use client";
 
 import { createClient } from "@/lib/supabase/client";
+import type { CheckpointTrigger } from "@/lib/lms/progress-checkpoint";
+import { buildProgressPayload } from "@/lib/lms/progress-request";
 
 export async function getVideoProgress(playlistId: string, videoId: string) {
   const supabase = createClient();
@@ -59,4 +61,84 @@ export async function saveProgress(
     },
     { onConflict: "user_id,playlist_id,video_id" },
   );
+}
+
+export type LessonProgressSnapshot = {
+  last_position_seconds: number;
+  resume_seconds: number;
+  completed: boolean;
+};
+
+export type SaveLessonProgressOptions = {
+  trigger?: CheckpointTrigger;
+  durationSeconds?: number | null;
+  completed?: boolean;
+  watchSeconds?: number | null;
+  keepalive?: boolean;
+};
+
+/** Reads the saved checkpoint for one LMS lesson, or null on any failure. */
+export async function getLessonProgress(
+  lessonId: string,
+): Promise<LessonProgressSnapshot | null> {
+  try {
+    const res = await fetch(
+      `/api/progress?lessonId=${encodeURIComponent(lessonId)}`,
+      { cache: "no-store" },
+    );
+    if (!res.ok) return null;
+
+    const body = (await res.json()) as Partial<LessonProgressSnapshot>;
+    return {
+      last_position_seconds: body.last_position_seconds ?? 0,
+      resume_seconds: body.resume_seconds ?? 0,
+      completed: Boolean(body.completed),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function lessonProgressBody(
+  lessonId: string,
+  positionSeconds: number,
+  options: SaveLessonProgressOptions = {},
+): string {
+  return JSON.stringify(
+    buildProgressPayload(lessonId, positionSeconds, options),
+  );
+}
+
+/** Upserts a checkpoint. Returns false when the write fails; the next tick retries. */
+export async function saveLessonProgress(
+  lessonId: string,
+  positionSeconds: number,
+  options: SaveLessonProgressOptions = {},
+): Promise<boolean> {
+  try {
+    const response = await fetch("/api/progress", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: lessonProgressBody(lessonId, positionSeconds, options),
+      keepalive: options.keepalive,
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Best-effort checkpoint that survives a tab close. */
+export function sendLessonProgressBeacon(
+  lessonId: string,
+  positionSeconds: number,
+  options: SaveLessonProgressOptions = {},
+): void {
+  if (typeof navigator === "undefined" || !navigator.sendBeacon) return;
+
+  const blob = new Blob(
+    [lessonProgressBody(lessonId, positionSeconds, options)],
+    { type: "application/json" },
+  );
+  navigator.sendBeacon("/api/progress", blob);
 }

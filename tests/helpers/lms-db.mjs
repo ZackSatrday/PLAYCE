@@ -36,6 +36,9 @@ export async function createTestDb() {
       if not exists (select 1 from pg_roles where rolname = 'authenticated') then
         create role authenticated nologin;
       end if;
+      if not exists (select 1 from pg_roles where rolname = 'service_role') then
+        create role service_role nologin bypassrls;
+      end if;
     end
     $$;
   `);
@@ -44,6 +47,24 @@ export async function createTestDb() {
   // created here (not by an LMS migration) so the completion-preserving trigger
   // in 0004 can be exercised in tests.
   await db.exec(`
+    create table if not exists public.playlists (
+      id             uuid primary key default gen_random_uuid(),
+      user_id        uuid not null,
+      yt_playlist_id text not null,
+      title          text not null default ''
+    );
+
+    alter table public.playlists enable row level security;
+    drop policy if exists playlists_select_own on public.playlists;
+    create policy playlists_select_own on public.playlists
+      for select to authenticated
+      using (user_id = auth.uid());
+    drop policy if exists playlists_delete_own on public.playlists;
+    create policy playlists_delete_own on public.playlists
+      for delete to authenticated
+      using (user_id = auth.uid());
+    grant select, insert, update, delete on public.playlists to anon, authenticated;
+
     create table if not exists public.progress (
       id            uuid primary key default gen_random_uuid(),
       user_id       uuid not null,
@@ -84,6 +105,15 @@ export async function createTestDb() {
     async asAnon(fn) {
       await db.exec("set role anon");
       await db.query("select set_config('request.jwt.claim.sub', '', false)");
+      try {
+        return await fn(db);
+      } finally {
+        await db.exec("reset role");
+      }
+    },
+
+    async asServiceRole(fn) {
+      await db.exec("set role service_role");
       try {
         return await fn(db);
       } finally {

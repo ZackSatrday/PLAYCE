@@ -17,8 +17,8 @@ Each phase records:
 | --- | --- | --- |
 | 0 | Schema migration + RLS (`courses`, `modules`, `lessons`) + `usage_events` | Complete |
 | 1 | Playlist → Course import | Complete |
-| 2 | Precise resume (`lesson_progress` checkpoints) | Not started |
-| 3 | `video_assets` cache + on-demand summary + `generation_jobs` lock | Not started |
+| 2 | Precise resume (`lesson_progress` checkpoints) | Complete |
+| 3 | `video_assets` cache + on-demand summary + `generation_jobs` lock | Implemented; live verification pending |
 | 4 | Timestamped notes | Not started |
 | 5 | Lazy quiz + attempts | Not started |
 | 6 | Dashboard (completion %, streaks, time spent) | Not started |
@@ -325,15 +325,156 @@ signed-in UI. After applying both migrations:
 
 ### Next phase
 
-Phase 2 replaces the legacy per-video `progress` writes with
-`lesson_progress` checkpoints keyed by `lesson_id`. It depends on:
+Phase 2 adds `lesson_progress` checkpoints and resume seeking for imported LMS
+lessons. Legacy playlists without an imported LMS course continue using the
+existing `progress` path.
 
-- `lessons.id` being stable from import
-- the existing `src/hooks/use-progress.ts` and `src/app/api/save-progress`
-  patterns
-- the player receiving `lesson_id` (not just `yt_video_id`) for the active
-  lesson
+---
 
-The next step is to add the `lesson_progress` migration, the checkpoint upsert
-route, and the resume-seek behavior in the player.
+## Phase 2 — Lesson progress checkpoints and resume
+
+**Status:** complete; the user applied the migration and confirmed resume works.
+
+### Scope from the plan
+
+- Persist checkpoints by `(user_id, lesson_id)` rather than by playlist/video.
+- Save on pause, seek, page hide, and a throttled playback tick.
+- Resume unfinished lessons from their saved position and restart completed
+  lessons.
+
+### Implementation
+
+| File | Change |
+| --- | --- |
+| `supabase/migrations/0007_lesson_progress.sql` | Adds `lesson_progress`, the unique user/lesson key, lookup indexes, RLS, completion timestamp handling, and protection against retargeting a row to a lesson the user does not own. |
+| `src/lib/lms/progress-checkpoint.ts` | Checkpoint timing, position clamping, completion threshold, and resume-position rules. |
+| `src/lib/lms/progress-request.ts` | Validates progress request bodies and builds the shared client payload. |
+| `src/lib/lms/lesson-progress.ts` | Upserts and reads lesson checkpoints; emits best-effort progress, session-end, resume-open, and completion events. |
+| `src/app/api/progress/route.ts` | Authenticated `POST` checkpoint and `GET` resume handlers. |
+| `src/hooks/use-progress.ts` | Adds client helpers for reading, saving, and beaconing LMS checkpoints while retaining legacy helpers for playlists without an imported course. |
+| `src/components/youtube-embed.tsx` | Sends LMS checkpoints on pause, detected seek, 15-second ticks, visibility change, and page hide. |
+| `src/components/player.tsx` | Accepts and forwards the active lesson ID. |
+| `src/app/(app)/playlist/[id]/playlist-view.tsx` | Maps playlist videos to imported lesson IDs, shows LMS completion, and resumes saved LMS positions. |
+| `tests/lms/phase2-*.test.mjs` | Covers checkpoint rules, request parsing, persistence/events, migration/RLS behavior, and player lesson-ID wiring. |
+
+### Verification
+
+`npm test` passes: 51 tests, 0 failures, using the shared
+`tests/helpers/lms-db.mjs` and `tests/helpers/register-alias.mjs` helpers.
+
+`npm run build` passes with Next.js 16.2.6 after allowing the build to fetch
+the Google Fonts already used by `src/app/layout.tsx`.
+
+Changed-file lint reports three `react-hooks/set-state-in-effect` errors in
+`playlist-view.tsx`, `player.tsx`, and `youtube-embed.tsx`, plus four
+exhaustive-deps warnings in `youtube-embed.tsx`. These existing hook findings
+remain; the unused lesson-ID warning found during this work was fixed by
+passing the ID into `Player`.
+
+### TDD findings and fixes
+
+1. A player-wiring test first failed because `activeLessonId` was computed but
+   not passed to `Player`. The prop is now connected, enabling LMS writes.
+2. An RLS test first failed because an update could retarget a user's progress
+   row to another user's lesson. The update policy now checks lesson ownership,
+   matching the insert policy.
+
+### Migration history
+
+The user applied the Phase 2 migration while it was named `0005_lesson_progress.sql`
+and confirmed resume worked. After pulling upstream, migrations `0005` and `0006`
+were added for playlist import leases and legacy completion preservation. The
+Phase 2 file is now `0007_lesson_progress.sql` to keep migration versions unique;
+the already-applied Phase 2 schema does not need to be applied again.
+
+---
+
+## Phase 3 — Shared summary cache and on-demand generation
+
+**Status:** implemented; live API verification pending
+
+### Scope from the plan
+
+- Generate a chapter summary when a lesson opens, then serve it from a shared
+  per-video cache.
+- Use one `generation_jobs` row per video and job type so concurrent requests
+  cannot make duplicate provider calls.
+- Record cache and provider events for the Phase 0 metrics.
+
+### Implementation
+
+| File | Change |
+| --- | --- |
+| `supabase/migrations/0008_video_assets_generation_jobs.sql` | Adds the shared `video_assets` cache, `generation_jobs`, RLS, and an atomic job-claim function with stale-lock recovery and rate-limit cooldown handling. |
+| `src/lib/lms/youtube-transcript.ts` | Loads public YouTube caption tracks and formats timestamped transcript text. |
+| `src/lib/lms/summary-generation.ts` | Calls Gemini Flash, Gemini Pro, then Llama through OpenRouter; validates chapter JSON and records each provider attempt. |
+| `src/lib/lms/summary-service.ts` | Checks cache, claims the generation lock, loads transcript, calls providers, persists the result, and records usage events. |
+| `src/lib/supabase/admin.ts` | Creates a server-only Supabase service-role client for shared cache and job writes. |
+| `src/app/api/summary/route.ts` | Authenticated on-demand summary endpoint; returns cached/generated summaries, processing state, or provider cooldown. |
+| `src/components/lesson-summary.tsx` | Requests the summary when the active video changes and renders timestamped chapters. |
+| `src/app/(app)/playlist/[id]/playlist-view.tsx` | Adds the summary panel below the active lesson player. |
+| `.env.example` | Documents the server-only `SUPABASE_SERVICE_ROLE_KEY` required by the route. |
+| `tests/lms/phase3-*.test.mjs` | Covers cache/job RLS, atomic claims, provider fallback and response parsing, transcript parsing, caching, cooldowns, and duplicate-call prevention. |
+
+### Decisions and limits
+
+- Summaries use only transcript text. Public caption tracks are fetched from
+  YouTube's timed-text endpoint; videos without public captions return an
+  unavailable response instead of generating a title-only guess.
+- `video_assets` is readable by signed-in users and writable only by the
+  service role. Job claims are exposed only to the service role.
+- The route requires `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, and
+  `OPENROUTER_API_KEY` for the full fallback chain. The service key must remain
+  server-side and be configured in local and deployment environments.
+- This phase implements summaries only. Quiz generation remains Phase 5.
+
+### Verification
+
+`npm test` passes: 65 tests, 0 failures. The Phase 3 tests use the shared
+`tests/helpers/lms-db.mjs` migration harness and
+`tests/helpers/register-alias.mjs` import helper.
+
+`npm run build` passes with Next.js 16.2.6 after allowing network access for
+the Google Fonts used by `src/app/layout.tsx`.
+
+Changed-file lint reports the same three `react-hooks/set-state-in-effect`
+errors and four exhaustive-deps warnings in the Phase 2 player files. The new
+Phase 3 TypeScript and test files lint clean.
+
+### Live checks still needed
+
+1. Apply any not-yet-applied upstream migrations `0005_course_import_lease.sql`
+   and `0006_progress_preserve_completed_null.sql`, plus
+   `0008_video_assets_generation_jobs.sql`. The already-applied Phase 2 schema
+   is equivalent to `0007_lesson_progress.sql`.
+2. Set `SUPABASE_SERVICE_ROLE_KEY` in local and deployment environments.
+3. Open a lesson with public captions and confirm the first open generates and
+   stores chapters, a second open is cached, and simultaneous opens make only
+   one provider call. Confirm no-caption and rate-limit responses are usable.
+
+Phase 4 is timestamped notes. No Phase 4 work is included here.
+
+---
+
+## Follow-up — deleted playlist cleanup
+
+Deleting a dashboard playlist previously removed only its legacy `playlists`
+row. The matching LMS course remained and its unique playlist index made a
+later import appear to be a duplicate.
+
+Migration `0009_delete_course_with_playlist.sql` adds an `AFTER DELETE`
+trigger that removes a matching course in the same transaction as future
+playlist deletes. Manual courses and courses with a saved playlist are
+preserved. Cascades remove a deleted course's modules, lessons, and lesson
+progress.
+
+Review note: the migration originally included a bulk delete of "orphaned"
+playlist courses (no matching `playlists` row). That was removed — the data
+cannot distinguish a deleted playlist from an import that never had a legacy
+row, so the cleanup could destroy live courses. Only the trigger, which is
+real deletion evidence, removes courses. The regression tests cover new
+deletes and cross-user isolation.
+
+Apply migration `0009` in Supabase, then delete and re-add a playlist to verify
+it imports as a new course.
 
