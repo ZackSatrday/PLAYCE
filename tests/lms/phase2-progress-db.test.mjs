@@ -12,6 +12,8 @@ async function upsertProgress(
   db,
   { userId, lessonId, position, completed = false, completedAt = null },
 ) {
+  // Mirrors the app's upsert: `completed_at` is never sent, so the conflicting
+  // row keeps its stored timestamp and the trigger only fills it when null.
   return db.query(
     `insert into public.lesson_progress
        (user_id, lesson_id, last_position_seconds, completed, completed_at, updated_at)
@@ -19,7 +21,6 @@ async function upsertProgress(
      on conflict (user_id, lesson_id) do update set
        last_position_seconds = excluded.last_position_seconds,
        completed = excluded.completed,
-       completed_at = excluded.completed_at,
        updated_at = excluded.updated_at
      returning last_position_seconds, completed, completed_at`,
     [userId, lessonId, position, completed, completedAt],
@@ -225,6 +226,37 @@ test("lesson_progress: a stale checkpoint cannot clear completed", async () => {
   assert.equal(
     stale.rows[0].completed_at.toISOString(),
     "2026-11-28T10:00:00.000Z",
+  );
+});
+
+test("lesson_progress: repeated completed checkpoints keep the first completion time", async () => {
+  const lessonA2 = ids.lessonsA[1];
+
+  const first = await ctx.asUser(USER_A, (db) =>
+    upsertProgress(db, {
+      userId: USER_A,
+      lessonId: lessonA2,
+      position: 600,
+      completed: true,
+    }),
+  );
+  assert.ok(first.rows[0].completed_at instanceof Date);
+
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  const second = await ctx.asUser(USER_A, (db) =>
+    upsertProgress(db, {
+      userId: USER_A,
+      lessonId: lessonA2,
+      position: 601,
+      completed: true,
+    }),
+  );
+
+  assert.equal(second.rows[0].completed, true);
+  assert.equal(
+    second.rows[0].completed_at.toISOString(),
+    first.rows[0].completed_at.toISOString(),
   );
 });
 

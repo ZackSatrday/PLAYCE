@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { isSummaryEnabled } from "@/lib/lms/summary-flag";
 
 type Chapter = {
   start_sec: number;
@@ -33,11 +34,14 @@ export function LessonSummary({
   videoId: string;
   title: string;
 }) {
+  const enabled = isSummaryEnabled();
   const [summary, setSummary] = useState<SummaryState | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const current = summary?.videoId === videoId ? summary : null;
 
   useEffect(() => {
+    if (!enabled) return;
+
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -106,7 +110,11 @@ export function LessonSummary({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [videoId, title, retryCount]);
+  }, [enabled, videoId, title, retryCount]);
+
+  if (!enabled) {
+    return null;
+  }
 
   return (
     <section className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -130,7 +138,12 @@ export function LessonSummary({
           <p className="text-sm text-[var(--muted)]">{current.message}</p>
           <button
             type="button"
-            onClick={() => setRetryCount((count) => count + 1)}
+            onClick={() => {
+              // Show the processing state immediately so the failed message
+              // does not linger while the retry request is in flight.
+              setSummary({ videoId, status: "processing" });
+              setRetryCount((count) => count + 1);
+            }}
             className="text-sm font-medium text-[var(--accent)] hover:underline"
           >
             Try again

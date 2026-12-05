@@ -18,23 +18,51 @@ function createFakeSupabase({ failOn = () => false } = {}) {
     return {
       upsert(payload, options) {
         calls.push({ table, op: "upsert", payload, options });
-        if (failOn(table, "upsert")) {
-          return Promise.resolve({
-            data: null,
-            error: { message: `simulated ${table} upsert failure` },
-          });
-        }
+        const result = () => {
+          if (failOn(table, "upsert")) {
+            return {
+              data: null,
+              error: { message: `simulated ${table} upsert failure` },
+            };
+          }
 
-        const key = `${payload.user_id}:${payload.lesson_id}`;
-        const index = db[table].findIndex(
-          (row) => `${row.user_id}:${row.lesson_id}` === key,
-        );
-        if (index >= 0) {
-          db[table][index] = { ...db[table][index], ...payload };
-        } else {
-          db[table].push({ id: `${table}-${db[table].length + 1}`, ...payload });
-        }
-        return Promise.resolve({ data: null, error: null });
+          const key = `${payload.user_id}:${payload.lesson_id}`;
+          const index = db[table].findIndex(
+            (row) => `${row.user_id}:${row.lesson_id}` === key,
+          );
+          const previous = index >= 0 ? db[table][index] : null;
+          const stored = {
+            ...(previous ?? { id: `${table}-${db[table].length + 1}` }),
+            ...payload,
+          };
+          // Emulates the lesson_progress_preserve_completed trigger: the
+          // stored completion is monotonic and its timestamp is set once.
+          if (previous?.completed && !stored.completed) {
+            stored.completed = true;
+          }
+          if (stored.completed && !stored.completed_at) {
+            stored.completed_at = new Date().toISOString();
+          }
+          if (index >= 0) db[table][index] = stored;
+          else db[table].push(stored);
+
+          return { data: [{ completed: stored.completed }], error: null };
+        };
+
+        return {
+          select() {
+            return {
+              maybeSingle() {
+                const { data, error } = result();
+                return Promise.resolve(
+                  error
+                    ? { data: null, error }
+                    : { data: data?.[0] ?? null, error: null },
+                );
+              },
+            };
+          },
+        };
       },
 
       insert(payload) {
@@ -175,6 +203,33 @@ test("an explicit completed flag wins over the position", async () => {
 
   assert.equal(result.completed, true);
   assert.equal(supabase.db.lesson_progress[0].completed, true);
+
+  // completed_at belongs to the database trigger so repeated completed
+  // checkpoints keep the original timestamp.
+  const upsert = supabase.calls.find((call) => call.op === "upsert");
+  assert.equal("completed_at" in upsert.payload, false);
+});
+
+test("the response reports the committed completion after a stale checkpoint", async () => {
+  const supabase = createFakeSupabase();
+  supabase.db.lesson_progress.push({
+    id: "lesson_progress-1",
+    user_id: USER,
+    lesson_id: LESSON,
+    last_position_seconds: 600,
+    completed: true,
+    completed_at: "2026-11-28T10:00:00.000Z",
+  });
+
+  const result = await recordLessonProgress(
+    supabase,
+    USER,
+    checkpoint({ positionSeconds: 10, completed: false }),
+  );
+
+  // The local value was false; the monotonic trigger committed true.
+  assert.equal(result.completed, true);
+  assert.equal(result.positionSeconds, 10);
 });
 
 test("a checkpoint write failure is surfaced", async () => {

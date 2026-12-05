@@ -109,21 +109,22 @@ export function lessonProgressBody(
   );
 }
 
-/** Upserts a checkpoint. A lost write is retried by the next tick. */
+/** Upserts a checkpoint. Returns false when the write fails; the next tick retries. */
 export async function saveLessonProgress(
   lessonId: string,
   positionSeconds: number,
   options: SaveLessonProgressOptions = {},
-): Promise<void> {
+): Promise<boolean> {
   try {
-    await fetch("/api/progress", {
+    const response = await fetch("/api/progress", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: lessonProgressBody(lessonId, positionSeconds, options),
       keepalive: options.keepalive,
     });
+    return response.ok;
   } catch {
-    /* ignore */
+    return false;
   }
 }
 

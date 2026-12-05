@@ -62,16 +62,26 @@ export async function recordLessonProgress(
     last_position_seconds: positionSeconds,
     completed,
     updated_at: nowIso,
+    // `completed_at` is deliberately not sent: the database trigger sets it
+    // only when it is still null, so repeated completed checkpoints keep the
+    // original completion timestamp.
   };
-  if (completed) row.completed_at = nowIso;
 
-  const { error } = await supabase
+  const { data: saved, error } = await supabase
     .from("lesson_progress")
-    .upsert(row, { onConflict: "user_id,lesson_id" });
+    .upsert(row, { onConflict: "user_id,lesson_id" })
+    .select("completed")
+    .maybeSingle();
 
   if (error) {
     throw new LessonProgressError(error.message, 500);
   }
+
+  // The committed row wins: the monotonic trigger may have upgraded a stale
+  // checkpoint to completed after the local value was computed.
+  const savedRow = saved as { completed?: unknown } | null;
+  const committedCompleted =
+    typeof savedRow?.completed === "boolean" ? savedRow.completed : completed;
 
   await logEvent(supabase, {
     user_id: userId,
@@ -102,7 +112,7 @@ export async function recordLessonProgress(
     });
   }
 
-  return { positionSeconds, completed };
+  return { positionSeconds, completed: committedCompleted };
 }
 
 export async function getLessonProgressForUser(

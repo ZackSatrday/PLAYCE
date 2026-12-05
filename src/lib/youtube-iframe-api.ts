@@ -33,6 +33,8 @@ export type YtPlayerInstance = {
   destroy: () => void;
   getCurrentTime: () => number;
   getDuration: () => number;
+  /** 0 = ended, 1 = playing, 2 = paused, 3 = buffering. */
+  getPlayerState?: () => number;
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   loadVideoById: (opts: { videoId: string; startSeconds?: number }) => void;
 };

@@ -12,6 +12,7 @@ import { useRouter } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { Player } from "@/components/player";
 import { LessonSummary } from "@/components/lesson-summary";
+import { isSummaryEnabled } from "@/lib/lms/summary-flag";
 import { usePlayer } from "@/context/player-context";
 import { VideoSidebar } from "@/components/video-sidebar";
 import type { VideoProgressHint } from "@/components/video-sidebar";
@@ -153,6 +154,10 @@ export function PlaylistView({ playlist, videos }: PlaylistViewProps) {
         let resumeYtId: string | null = null;
         let resumeSeconds = 0;
         const lessonIds = Object.values(lessonMap);
+        // True once lesson_progress has any say for this course. Legacy
+        // progress stops being written the moment lessons are mapped, so it is
+        // only a trustworthy resume source while LMS checkpoints are empty.
+        let lmsAuthoritative = false;
 
         if (lessonIds.length > 0) {
           const { data: rows } = await supabase
@@ -167,6 +172,7 @@ export function PlaylistView({ playlist, videos }: PlaylistViewProps) {
             | { lesson_id: string; last_position_seconds: number }
             | undefined;
           if (row && row.last_position_seconds > 0) {
+            lmsAuthoritative = true;
             resumeYtId =
               Object.keys(lessonMap).find(
                 (ytId) => lessonMap[ytId] === row.lesson_id,
@@ -175,10 +181,24 @@ export function PlaylistView({ playlist, videos }: PlaylistViewProps) {
               row.last_position_seconds,
               null,
             );
+          } else if (row) {
+            // Started but at zero: LMS is still newer than legacy progress.
+            lmsAuthoritative = true;
+          } else {
+            // No incomplete checkpoint. If the course has no progress rows at
+            // all, legacy progress is still the freshest source (positions
+            // from before the import). If rows exist, every lesson is
+            // complete and resuming from frozen legacy data would be stale.
+            const { data: existing } = await supabase
+              .from("lesson_progress")
+              .select("lesson_id")
+              .in("lesson_id", lessonIds)
+              .limit(1);
+            lmsAuthoritative = (existing ?? []).length > 0;
           }
         }
 
-        if (!resumeYtId) {
+        if (!resumeYtId && !lmsAuthoritative) {
           const legacy = await getResumeVideo(id);
           if (legacy) {
             resumeYtId = legacy.video_id;
@@ -342,7 +362,9 @@ export function PlaylistView({ playlist, videos }: PlaylistViewProps) {
           resumeTimestampRef={resumeTimestampRef}
           onVideoWatched={handleVideoWatched}
         />
-        <LessonSummary videoId={activeYtId} title={active?.title ?? ""} />
+        {isSummaryEnabled() ? (
+          <LessonSummary videoId={activeYtId} title={active?.title ?? ""} />
+        ) : null}
       </div>
       <aside className="w-full shrink-0 lg:max-w-sm">
         <VideoSidebar

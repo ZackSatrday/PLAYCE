@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { isSummaryEnabled } from "@/lib/lms/summary-flag";
 import {
   requestVideoSummary,
   VideoSummaryError,
@@ -12,6 +13,10 @@ export const maxDuration = 60;
 const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
 export async function GET(request: Request) {
+  if (!isSummaryEnabled()) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+
   const url = new URL(request.url);
   const videoId = url.searchParams.get("videoId")?.trim() ?? "";
   const title = (url.searchParams.get("title") ?? "").trim().slice(0, 240);
@@ -54,6 +59,18 @@ export async function GET(request: Request) {
         : 120;
       return NextResponse.json(
         { error: "Summary providers are rate limited", retry_after: result.retryAfter },
+        { status: 429, headers: { "Retry-After": String(seconds) } },
+      );
+    }
+    if (result.state === "user_limited") {
+      const seconds = result.retryAfter
+        ? Math.max(1, Math.ceil((Date.parse(result.retryAfter) - Date.now()) / 1000))
+        : 3600;
+      return NextResponse.json(
+        {
+          error: "Daily summary limit reached",
+          retry_after: result.retryAfter,
+        },
         { status: 429, headers: { "Retry-After": String(seconds) } },
       );
     }

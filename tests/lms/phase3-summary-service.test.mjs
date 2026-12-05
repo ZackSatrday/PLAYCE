@@ -19,16 +19,24 @@ function fakeSupabase({ asset = null } = {}) {
     return {
       select() {
         const filters = [];
+        const matches = (row) => filters.every((predicate) => predicate(row));
         const query = {
           eq(column, value) {
-            filters.push([column, value]);
+            filters.push((row) => row[column] === value);
+            return query;
+          },
+          gte(column, value) {
+            filters.push((row) => row[column] >= value);
             return query;
           },
           maybeSingle() {
-            const row = db[table].find((candidate) =>
-              filters.every(([column, value]) => candidate[column] === value),
-            );
+            const row = db[table].find(matches);
             return Promise.resolve({ data: row ?? null, error: null });
+          },
+          // Awaiting the builder returns a row count (count queries).
+          then(resolve, reject) {
+            const count = db[table].filter(matches).length;
+            return Promise.resolve({ count, error: null }).then(resolve, reject);
           },
         };
         return query;
@@ -233,6 +241,50 @@ test("all-provider rate limits store a retry cooldown", async () => {
     supabase.db.generation_jobs[0].retry_after,
     "2026-11-28T10:02:00.000Z",
   );
+});
+
+test("the per-user daily cap blocks uncached generation with 429 details", async () => {
+  const supabase = fakeSupabase();
+  // 20 provider calls already logged today (the cap), plus rows that must not
+  // count: one from yesterday and one from another user.
+  for (let i = 0; i < 20; i++) {
+    supabase.db.usage_events.push({
+      user_id: USER,
+      event_type: "llm_call",
+      created_at: "2026-11-28T05:00:00.000Z",
+    });
+  }
+  supabase.db.usage_events.push({
+    user_id: USER,
+    event_type: "llm_call",
+    created_at: "2026-11-27T23:59:00.000Z",
+  });
+  supabase.db.usage_events.push({
+    user_id: "other-user",
+    event_type: "llm_call",
+    created_at: "2026-11-28T05:00:00.000Z",
+  });
+
+  let generationCalls = 0;
+  const result = await requestVideoSummary(
+    supabase,
+    USER,
+    { videoId: VIDEO, title: "Lesson" },
+    dependencies({
+      generate: async () => {
+        generationCalls += 1;
+        return dependencies().generate();
+      },
+    }),
+  );
+
+  assert.deepEqual(result, {
+    state: "user_limited",
+    retryAfter: "2026-11-29T00:00:00.000Z",
+  });
+  assert.equal(generationCalls, 0);
+  // The job is never claimed when the cap is reached.
+  assert.equal(supabase.db.generation_jobs.length, 0);
 });
 
 test("unexpected generation errors release the lock for a later retry", async () => {

@@ -462,12 +462,18 @@ Deleting a dashboard playlist previously removed only its legacy `playlists`
 row. The matching LMS course remained and its unique playlist index made a
 later import appear to be a duplicate.
 
-Migration `0009_delete_course_with_playlist.sql` first removes orphaned
-playlist courses left by earlier deletes, then adds an `AFTER DELETE` trigger
-that removes a matching course in the same transaction as future playlist
-deletes. Manual courses and courses with a saved playlist are preserved.
-Cascades remove a deleted course's modules, lessons, and lesson progress. The
-regression tests cover old orphans, new deletes, and cross-user isolation.
+Migration `0009_delete_course_with_playlist.sql` adds an `AFTER DELETE`
+trigger that removes a matching course in the same transaction as future
+playlist deletes. Manual courses and courses with a saved playlist are
+preserved. Cascades remove a deleted course's modules, lessons, and lesson
+progress.
+
+Review note: the migration originally included a bulk delete of "orphaned"
+playlist courses (no matching `playlists` row). That was removed — the data
+cannot distinguish a deleted playlist from an import that never had a legacy
+row, so the cleanup could destroy live courses. Only the trigger, which is
+real deletion evidence, removes courses. The regression tests cover new
+deletes and cross-user isolation.
 
 Apply migration `0009` in Supabase, then delete and re-add a playlist to verify
 it imports as a new course.

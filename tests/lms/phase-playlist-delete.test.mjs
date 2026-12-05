@@ -85,10 +85,10 @@ test("deleting a playlist cannot remove another user's matching course", async (
   assert.equal(userBCourse.rows.length, 1);
 });
 
-test("migration cleanup removes old orphaned playlist courses", async () => {
+test("migration keeps playlist courses that have no deletion evidence", async () => {
   const course = (
     await ctx.db.query(
-      "insert into public.courses (user_id, title, source_type, source_playlist_id, import_status) values ($1, 'Orphan', 'playlist', 'PL_orphaned', 'ready') returning id",
+      "insert into public.courses (user_id, title, source_type, source_playlist_id, import_status) values ($1, 'Uncertain', 'playlist', 'PL_uncertain', 'ready') returning id",
       [USER_A],
     )
   ).rows[0];
@@ -100,7 +100,7 @@ test("migration cleanup removes old orphaned playlist courses", async () => {
   ).rows[0];
   const lesson = (
     await ctx.db.query(
-      "insert into public.lessons (module_id, youtube_video_id, title) values ($1, 'lmnopqrstuv', 'Orphaned lesson') returning id",
+      "insert into public.lessons (module_id, youtube_video_id, title) values ($1, 'lmnopqrstuv', 'Uncertain lesson') returning id",
       [mod.id],
     )
   ).rows[0];
@@ -111,6 +111,8 @@ test("migration cleanup removes old orphaned playlist courses", async () => {
   );
   await ctx.db.exec(migration);
 
+  // A course with no matching playlists row cannot be proven deleted (an
+  // import without a legacy row looks the same), so it must survive.
   for (const [table, id] of [
     ["courses", course.id],
     ["modules", mod.id],
@@ -120,6 +122,6 @@ test("migration cleanup removes old orphaned playlist courses", async () => {
       `select id from public.${table} where id = $1`,
       [id],
     );
-    assert.equal(remaining.rows.length, 0, `${table} row should be removed`);
+    assert.equal(remaining.rows.length, 1, `${table} row should be kept`);
   }
 });

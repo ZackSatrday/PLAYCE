@@ -1,18 +1,12 @@
 -- Removing a legacy playlist also removes its LMS course. The trigger runs in
 -- the same transaction as the playlist DELETE, so the two representations do
 -- not get out of sync.
-
--- Clean up playlist courses left behind by deletes performed before the
--- trigger existed. Manual courses and courses with a saved playlist remain.
-delete from public.courses c
-where c.source_type = 'playlist'
-  and c.source_playlist_id is not null
-  and not exists (
-    select 1
-    from public.playlists p
-    where p.user_id = c.user_id
-      and p.yt_playlist_id = c.source_playlist_id
-  );
+--
+-- There is deliberately no bulk cleanup of playlist courses that have no
+-- matching `playlists` row: that signal cannot prove a delete happened, because
+-- an import that never saved a legacy row looks identical. Courses without
+-- verified deletion evidence are kept; the trigger below is the evidence for
+-- every future delete.
 
 create or replace function public.delete_course_after_playlist_delete()
 returns trigger

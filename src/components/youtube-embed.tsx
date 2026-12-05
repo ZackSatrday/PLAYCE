@@ -128,9 +128,13 @@ export function YoutubeEmbed({
         completed,
         watchSeconds,
         keepalive,
+      }).then((saved) => {
+        // Only a successful write advances the throttle bookkeeping, so a
+        // failed checkpoint stays eligible for the next attempt.
+        if (!saved) return;
+        lastCheckpointAtRef.current = Date.now();
+        lastCheckpointPositionRef.current = Math.floor(positionSeconds);
       });
-      lastCheckpointAtRef.current = Date.now();
-      lastCheckpointPositionRef.current = Math.floor(positionSeconds);
       return;
     }
 
@@ -325,7 +329,18 @@ export function YoutubeEmbed({
 
   useEffect(() => {
     async function handleVisibilityChange() {
-      if (document.visibilityState !== "hidden") return;
+      if (document.visibilityState !== "hidden") {
+        // Restart the watch clock only when playback is actually active and
+        // the clock is not already running, so paused time is not counted and
+        // no duplicate intervals start.
+        if (
+          playingSinceRef.current === null &&
+          playerRef.current?.getPlayerState?.() === 1
+        ) {
+          playingSinceRef.current = Date.now();
+        }
+        return;
+      }
 
       const time = playerRef.current?.getCurrentTime?.() ?? 0;
       const lesson = lessonIdRef.current;

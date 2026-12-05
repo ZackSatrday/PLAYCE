@@ -5,6 +5,13 @@ import type { SummaryChapter } from "@/lib/lms/summary-generation";
 
 const RATE_LIMIT_COOLDOWN_MS = 2 * 60 * 1000;
 
+/**
+ * Per-user daily cap on provider attempts (design doc: "per-user daily cap
+ * and cooldown on generation endpoints"), counted from `llm_call` events for
+ * the current UTC day. Shared across server instances through the database.
+ */
+const DAILY_LLM_CALL_LIMIT = 20;
+
 export class VideoSummaryError extends Error {
   readonly status: number;
 
@@ -25,6 +32,7 @@ export type VideoSummaryResult =
     }
   | { state: "processing"; retryAfter: string | null }
   | { state: "rate_limited"; retryAfter: string | null }
+  | { state: "user_limited"; retryAfter: string | null }
   | { state: "failed"; error: string };
 
 type SummaryDependencies = {
@@ -34,7 +42,6 @@ type SummaryDependencies = {
 };
 
 type AssetRow = {
-  transcript: string | null;
   summary: SummaryChapter[] | null;
   language: string | null;
   provider: string | null;
@@ -95,7 +102,7 @@ export async function requestVideoSummary(
   const now = dependencies.now ?? (() => new Date());
   const { data: cachedData, error: cacheError } = await supabase
     .from("video_assets")
-    .select("transcript, summary, language, provider, model")
+    .select("summary, language, provider, model")
     .eq("youtube_video_id", videoId)
     .maybeSingle();
   if (cacheError) throw new VideoSummaryError(cacheError.message);
@@ -124,6 +131,24 @@ export async function requestVideoSummary(
     meta: { job_type: "summary" },
   });
 
+  // Per-user daily cap on generation, enforced before the job claim so a
+  // single account cannot spend unlimited provider calls.
+  const dayStart = now();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const { count: llmCalls, error: limitError } = await supabase
+    .from("usage_events")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .eq("event_type", "llm_call")
+    .gte("created_at", dayStart.toISOString());
+  if (limitError) throw new VideoSummaryError(limitError.message);
+
+  if ((llmCalls ?? 0) >= DAILY_LLM_CALL_LIMIT) {
+    const resetsAt = new Date(dayStart);
+    resetsAt.setUTCDate(resetsAt.getUTCDate() + 1);
+    return { state: "user_limited", retryAfter: resetsAt.toISOString() };
+  }
+
   const { data: claimData, error: claimError } = await supabase
     .rpc("claim_generation_job", {
       p_youtube_video_id: videoId,
@@ -145,7 +170,7 @@ export async function requestVideoSummary(
     // The winning request may have saved the asset just before this read.
     const { data: readyData, error: readyError } = await supabase
       .from("video_assets")
-      .select("transcript, summary, language, provider, model")
+      .select("summary, language, provider, model")
       .eq("youtube_video_id", videoId)
       .maybeSingle();
     if (readyError) throw new VideoSummaryError(readyError.message);
